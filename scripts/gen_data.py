@@ -18,12 +18,12 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# tag_id: base, amp_drift, period_h, sigma_ar, phi, unit_scale_for_ramp
+# tag_id: base, amp_drift, period_h, sigma_ar, phi_proc (AR для прогноза), sigma_meas
 TAG_PARAMS = {
-    1: dict(base=85.0, amp=2.5, period_h=12.0, sigma=0.35, phi=0.92),   # T101 °C, hi=92
-    2: dict(base=5.3,  amp=0.4, period_h=8.0,  sigma=0.06, phi=0.90),   # P201 бар, hi=6.5
-    3: dict(base=18.5, amp=2.0, period_h=24.0, sigma=0.45, phi=0.88),   # F301 м3/ч, lo=12
-    4: dict(base=98.0, amp=0.5, period_h=16.0, sigma=0.12, phi=0.93),   # C401 %,  lo=96.5
+    1: dict(base=85.0, amp=2.5, period_h=12.0, sigma=0.35, phi=0.92, phi_proc=0.55, sigma_meas=0.6),   # T101 °C, hi=92
+    2: dict(base=5.3,  amp=0.4, period_h=8.0,  sigma=0.06, phi=0.90, phi_proc=0.55, sigma_meas=0.10),  # P201 бар, hi=6.5
+    3: dict(base=18.5, amp=2.0, period_h=24.0, sigma=0.45, phi=0.88, phi_proc=0.55, sigma_meas=0.8),   # F301 м3/ч, lo=12
+    4: dict(base=98.0, amp=0.5, period_h=16.0, sigma=0.12, phi=0.93, phi_proc=0.55, sigma_meas=0.25),  # C401 %,  lo=96.5
 }
 
 # Аварии: (tag_id, день_недели_0..6, час_start, длительность_мин, тип, амплитуда, направление)
@@ -42,16 +42,34 @@ FAULTS = [
 
 
 def gen_series(tag_id: int, n: int, step_s: int, rng: random.Random) -> np.ndarray:
+    """Ряд = база + дрейф + AR(1)-процесс + MA(q)-шум датчика.
+
+    Требования к «честности» ML-задачи (проверены численно):
+      * y[t+H] НЕ должен быть точной линейной комбинацией L предыдущих
+        отсчётов — иначе OLS даёт нулевую ошибку и сравнивать модели бессмысленно.
+        Поэтому: (а) шум НЕ квантуется сеткой (квантованный ряд точно
+        линейно-рекуррентен); (б) процесс — AR(1), а не AR(2)+L>=H+2
+        (AR(2) при L>=H+2 также точно воспроизводится лаговой регрессией).
+      * MA(q)-компонента шума датчика (скользящее среднее инноваций)
+        непредсказуема на горизонте H: остаётся конечная ошибка прогноза,
+        ridge регуляризует веса на 30 коррелированных лагах и выигрывает у OLS.
+    """
     p = TAG_PARAMS[tag_id]
+    rs = np.random.RandomState(1000 + tag_id)
     t = np.arange(n) * step_s / 3600.0  # часы
     y = p["base"] + p["amp"] * np.sin(2 * np.pi * t / p["period_h"] + tag_id)
-    # AR(1)-шум
+    # AR(1)-компонента процесса
     noise = np.zeros(n)
-    e = rng.gauss(0, p["sigma"])
-    for i in range(n):
-        noise[i] = p["phi"] * (noise[i - 1] if i else 0.0) + e
-        e = rng.gauss(0, p["sigma"])
+    for i in range(1, n):
+        noise[i] = p["phi_proc"] * noise[i - 1] + rs.normal(0, p["sigma"])
     y += noise
+    # MA(q) измерительного канала: e_t + (e_{t-1}+...+e_{t-q+1})/q — white-ish,
+    # но с локальной корреляцией; в конечнолаговом представлении не воспроизводится
+    q = 4
+    eps = rs.normal(0, p["sigma_meas"], n + q)
+    ma = np.convolve(eps[:n], np.ones(q) / q, mode="valid")[:n] if False else \
+        np.array([eps[i:i + q].mean() for i in range(n)])
+    y += eps[q - 1:q - 1 + n] * 0.7 + ma * 0.3
     return y
 
 
