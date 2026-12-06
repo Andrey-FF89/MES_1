@@ -65,3 +65,37 @@ Series Database::loadSeries(int tagId, const QDateTime &from, const QDateTime &t
     }
     return out;
 }
+
+bool Database::logAlarm(const AlarmRecord &a, QString *err) {
+    QSqlQuery q(db_);
+    q.prepare("INSERT INTO alarm_log(tag_id, ts, kind, value, threshold_hit, eta_ts)"
+              " VALUES (?,?,?,?,?,?)");
+    q.addBindValue(a.tagId);
+    q.addBindValue(a.ts.toString(Qt::ISODateWithMs));
+    q.addBindValue(a.kind);
+    q.addBindValue(a.value);
+    q.addBindValue(a.thresholdHit);
+    q.addBindValue(a.etaTs.isValid() ? a.etaTs.toString(Qt::ISODateWithMs) : QVariant());
+    if (!q.exec()) { if (err) *err = q.lastError().text(); return false; }
+    return true;
+}
+
+QVector<AlarmRecord> Database::recentAlarms(int limit) {
+    QVector<AlarmRecord> out;
+    QSqlQuery q(db_);
+    q.prepare("SELECT tag_id, ts, kind, value, threshold_hit, eta_ts"
+              " FROM alarm_log ORDER BY id DESC LIMIT ?");
+    q.addBindValue(limit);
+    q.exec();
+    while (q.next()) {
+        AlarmRecord a;
+        a.tagId = q.value(0).toInt();
+        a.ts = parseIso(q.value(1).toString());
+        a.kind = q.value(2).toString();
+        a.value = q.value(3).toDouble();
+        a.thresholdHit = q.value(4).toDouble();
+        if (!q.value(5).isNull()) a.etaTs = parseIso(q.value(5).toString());
+        out.push_back(a);
+    }
+    return out;
+}

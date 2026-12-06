@@ -6,6 +6,7 @@
 #include "ShiftSummaryPanel.h"
 
 class QListWidget; class QDateTimeEdit; class QComboBox; class QLabel;
+class QTableWidget; class QListWidgetItem;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -15,8 +16,10 @@ private slots:
     void refresh();                 // пересчёт по выбранному интервалу/тегам
     void exportCsv();
     void showCompare();
+    void onTagClicked(QListWidgetItem *it);
 private:
     void buildUi();
+    void logAlarms(const QVector<TagInfo> &sel, const QVector<Series> &series);
     Database &db_;
     ModelStore &ms_;
     QVector<TagInfo> tags_;
@@ -28,5 +31,6 @@ private:
     QComboBox *modelBox_ = nullptr;
     TrendWidget *trend_ = nullptr;
     ShiftSummaryPanel *summary_ = nullptr;
+    QTableWidget *alarmsTable_ = nullptr;   // прогноз по всем тегам + журнал
     QLabel *forecastLabel_ = nullptr;
 };

@@ -1,12 +1,13 @@
 #include "MainWindow.h"
 #include "ModelCompareDialog.h"
 #include "../stats/DeviationAnalyzer.h"
+#include "../stats/Predictor.h"
+#include "../core/Forecaster.h"
 #include <QListWidget>
 #include <QDateTimeEdit>
 #include <QComboBox>
 #include <QLabel>
 #include <QPushButton>
-#include <QDockWidget>
 #include <QToolBar>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -16,6 +17,9 @@
 #include <QApplication>
 #include <QStyle>
 #include <QStatusBar>
+#include <QTableWidget>
+#include <QHeaderView>
+#include <QSet>
 #include <cmath>
 #include <omp.h>
 
@@ -29,17 +33,13 @@ MainWindow::MainWindow(Database &db, ModelStore &ms, QWidget *p)
 
 void MainWindow::buildUi() {
     setWindowTitle("MES-мониторинг технологических показателей");
-    resize(1280, 800);
+    resize(1360, 840);
 
     auto *panel = new QWidget(this);
     auto *pl = new QVBoxLayout(panel);
 
-    pl->addWidget(new QLabel("Теги:", panel));
+    pl->addWidget(new QLabel("Теги (клик — показать на графике):", panel));
     tagList_ = new QListWidget(panel);
-    tagList_->setSelectionBehavior(QAbstractItemView::SelectItems);
-    for (const auto &t : tags_) {
-    }
-    // Qt6: множественный выбор через checkboxes
     for (const auto &t : tags_) {
         auto *it = new QListWidgetItem(QString("%1 — %2 [%3]")
             .arg(t.name, t.description, t.unit), tagList_);
@@ -48,6 +48,8 @@ void MainWindow::buildUi() {
         it->setData(Qt::UserRole, t.id);
     }
     connect(tagList_, &QListWidget::itemChanged, this, [this](QListWidgetItem*){ refresh(); });
+    connect(tagList_, &QListWidget::itemClicked, this, &MainWindow::onTagClicked);
+    pl->addWidget(tagList_, 1);
 
     auto *timeRow = new QHBoxLayout();
     timeRow->addWidget(new QLabel("Интервал:", panel));
@@ -75,12 +77,15 @@ void MainWindow::buildUi() {
             .arg(s.start.toString("MM-dd hh:mm"), s.end.toString("MM-dd hh:mm"), s.crew),
             s.id);
     shiftRow->addWidget(shiftBox_, 1);
+    pl->addLayout(shiftRow);
+
+    auto *modelRow = new QHBoxLayout();
     modelBox_ = new QComboBox(panel);
     modelBox_->addItem("Ridge (основная)", 0);
     modelBox_->addItem("Linear-Lag (базовая)", 1);
-    shiftRow->addWidget(new QLabel("Модель прогноза:", panel));
-    shiftRow->addWidget(modelBox_);
-    pl->addLayout(shiftRow);
+    modelRow->addWidget(new QLabel("Модель прогноза:", panel));
+    modelRow->addWidget(modelBox_, 1);
+    pl->addLayout(modelRow);
 
     auto *btns = new QHBoxLayout();
     auto *refreshBtn = new QPushButton("Пересчитать", panel);
@@ -102,8 +107,21 @@ void MainWindow::buildUi() {
 
     forecastLabel_ = new QLabel("Прогноз: —", panel);
     forecastLabel_->setWordWrap(true);
+    forecastLabel_->setTextFormat(Qt::RichText);
     forecastLabel_->setStyleSheet("padding:6px; background:#eef3fb; border:1px solid #b9c8e0;");
     pl->addWidget(forecastLabel_);
+
+    // таблица «прогноз по тегам»
+    alarmsTable_ = new QTableWidget(panel);
+    alarmsTable_->setColumnCount(5);
+    alarmsTable_->setHorizontalHeaderLabels({"Тег", "Последнее", "Прогноз H",
+                                             "ETA выхода", "Статус"});
+    alarmsTable_->verticalHeader()->setVisible(false);
+    alarmsTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    alarmsTable_->horizontalHeader()->setStretchLastSection(true);
+    alarmsTable_->setMaximumHeight(180);
+    pl->addWidget(new QLabel("Предиктивная аналитика (по последним точкам интервала):", panel));
+    pl->addWidget(alarmsTable_);
 
     trend_ = new TrendWidget(this);
     summary_ = new ShiftSummaryPanel(this);
@@ -127,11 +145,16 @@ void MainWindow::buildUi() {
                   "Сравнение ML-моделей", this, &MainWindow::showCompare);
 }
 
+void MainWindow::onTagClicked(QListWidgetItem *it) {
+    Q_UNUSED(it);
+    refresh();   // setData внутри refresh использует currentRow
+}
+
 void MainWindow::refresh() {
     const QDateTime t0 = fromEd_->dateTime(), t1 = toEd_->dateTime();
     if (t0 >= t1) return;
 
-    // выбранные теги
+    // выбранные (отмеченные) теги
     QVector<TagInfo> sel;
     for (int i = 0; i < tagList_->count(); ++i) {
         auto *it = tagList_->item(i);
@@ -139,65 +162,111 @@ void MainWindow::refresh() {
             for (const auto &t : tags_) if (t.id == it->data(Qt::UserRole).toInt())
                 sel.push_back(t);
     }
-    if (sel.isEmpty()) { summary_->setStats({}, "нет тегов"); return; }
+    if (sel.isEmpty()) {
+        summary_->setStats({}, "нет тегов");
+        forecastLabel_->setText("Отмечен хотя бы один тег.");
+        return;
+    }
 
     // загрузка рядов из БД
     QVector<Series> series(sel.size());
     for (int i = 0; i < sel.size(); ++i)
         series[i] = db_.loadSeries(sel[i].id, t0, t1);
 
-    // OpenMP: параллельная сводка по тегам
+    // OpenMP: параллельная сводка отклонений по тегам
+    const qint64 tCalc0 = QDateTime::currentMSecsSinceEpoch();
     auto stats = DeviationAnalyzer::analyzeShift(sel, series);
+    const double calcMs = QDateTime::currentMSecsSinceEpoch() - tCalc0;
 
     QString label = QString("%1 → %2").arg(t0.toString("yyyy-MM-dd hh:mm"),
                                            t1.toString("yyyy-MM-dd hh:mm"));
     summary_->setStats(stats, label);
 
-    // график по первому выбранному тегу + прогноз основной моделью
-    trend_->setTag(sel[0]);
-    const int algoIdx = modelBox_->currentIndex();
-    const QString algo = algoIdx == 0 ? "ridge" : "linear_lag";
-    QVector<QPointF> fc;
-    qint64 endMs = 0; double sigma = 0; int hz = 15;
-    QString warn;
-    for (const LagModel &m : ms_.all()) {
-        if (m.tagId != sel[0].id || m.algo != algo) continue;
-        if (series[0].size() < m.lags) break;
-        endMs = series[0].last().ms;
-        sigma = m.sigmaResid;
-        hz = m.horizonMin;
-        // строим прогнозную траекторию на horizon вперёд (рекурсивно)
-        QVector<double> buf;
-        for (const Point &p : series[0]) buf.push_back(p.v);
-        const qint64 stepMs = buf.size() > 1 ? series[0][1].ms - series[0][0].ms : 60000;
-        const int h = qMax(1, int(std::lround(m.horizonMin * 60000.0 / stepMs)));
-        for (int k = 0; k < h; ++k) {
-            double pred = m.b;
-            const int e = buf.size() - 1;
-            for (int j = 0; j < m.lags; ++j) pred += m.w[j] * buf[e - m.lags + 1 + j];
-            fc.append(QPointF((k + 1) * stepMs / 60000.0, pred));
-            buf.push_back(pred);
-        }
-        // предупреждение: пересечение порога прогнозом
-        qint64 eta = DeviationAnalyzer::breachEta(series[0], m, sel[0].lo, sel[0].hi, h + 30);
-        if (eta > 0) {
-            const QDateTime when = QDateTime::fromMSecsSinceEpoch(endMs + eta, Qt::UTC);
-            warn = QString("<b style='color:#b00020'>⚠ ПРОГНОЗ выхода %1 за регламент</b>"
-                           " через ~%2 мин (ожидаемо к %3). Модель: %4, MAE=%5.")
-                   .arg(sel[0].name)
-                   .arg(eta / 60000.0, 0, 'f', 1)
-                   .arg(when.toString("hh:mm UTC"), m.algo)
-                   .arg(m.mae, 0, 'f', 3);
+    // OpenMP: параллельный инференс прогнозов по всем тегам
+    const QString algo = modelBox_->currentIndex() == 0 ? "ridge" : "linear_lag";
+    auto fcAll = Predictor::run(sel, series, ms_, algo);
+
+    // таблица прогнозов + предупреждения + журнал алармов
+    alarmsTable_->setRowCount(fcAll.size());
+    QString warnHtml;
+    int nWarn = 0;
+    for (int i = 0; i < fcAll.size(); ++i) {
+        const TagForecast &f = fcAll[i];
+        alarmsTable_->setItem(i, 0, new QTableWidgetItem(f.tagName));
+        alarmsTable_->setItem(i, 1, new QTableWidgetItem(QString::number(f.lastValue, 'f', 2)));
+        alarmsTable_->setItem(i, 2, new QTableWidgetItem(
+            f.valid ? QString::number(f.predHorizon, 'f', 2) : "—"));
+        if (f.etaMs >= 0) {
+            ++nWarn;
+            const qint64 endMs = series[i].isEmpty() ? 0 : series[i].last().ms;
+            const QDateTime eta = QDateTime::fromMSecsSinceEpoch(endMs + f.etaMs, Qt::UTC);
+            alarmsTable_->setItem(i, 3, new QTableWidgetItem(
+                QString("+%1 мин → %2").arg(f.etaMs / 60000.0, 0, 'f', 0)
+                                        .arg(eta.toString("hh:mm"))));
+            alarmsTable_->setItem(i, 4, new QTableWidgetItem(
+                QString("⚠ выход к порогу %1").arg(f.breachLevel)));
+            alarmsTable_->item(i, 4)->setForeground(QColor(176, 0, 32));
+            if (warnHtml.isEmpty())
+                warnHtml = QString("<b style='color:#b00020'>⚠ ПРОГНОЗ: %1</b> пересечёт порог %2 "
+                                   "через ~%3 мин (ожидаемо к %4). Модель %5, MAE=%6, RMSE=%7.")
+                           .arg(f.tagName).arg(f.breachLevel)
+                           .arg(f.etaMs / 60000.0, 0, 'f', 0)
+                           .arg(eta.toString("hh:mm UTC"), f.algo)
+                           .arg(f.mae, 0, 'f', 3).arg(f.rmse, 0, 'f', 3);
         } else {
-            warn = QString("Прогноз (%1): выход за регламент не ожидается в горизонте %2 мин."
-                           "  Метрики модели: MAE=%3, RMSE=%4, R²=%5")
-                   .arg(m.algo).arg(m.horizonMin)
-                   .arg(m.mae, 0, 'f', 3).arg(m.rmse, 0, 'f', 3).arg(m.r2, 0, 'f', 3);
+            alarmsTable_->setItem(i, 3, new QTableWidgetItem("—"));
+            alarmsTable_->setItem(i, 4, new QTableWidgetItem(f.valid ? "норма" : "нет модели/данных"));
         }
-        break;
     }
-    trend_->setData(series[0], fc, endMs, hz, sigma);
-    forecastLabel_->setText(warn.isEmpty() ? "Прогноз: недостаточно данных" : warn);
+    forecastLabel_->setText(!warnHtml.isEmpty()
+        ? warnHtml + QString("  Всего предупреждений: %1.").arg(nWarn)
+        : QString("Прогноз (%1): выход за регламент не ожидается ни по одному тегу "
+                  "в горизонте моделей. Параллельный расчёт: %2 потоков, %.1 мс.")
+          .arg(algo).arg(omp_get_max_threads()).arg(calcMs));
+
+    // график: кликнутый тег (или первый отмеченный)
+    int chartIdx = tagList_->currentRow();
+    if (chartIdx < 0 || tagList_->item(chartIdx)->checkState() != Qt::Checked) chartIdx = 0;
+    int selIdx = -1;
+    for (int i = 0; i < sel.size(); ++i)
+        if (sel[i].id == tagList_->item(chartIdx)->data(Qt::UserRole).toInt()) selIdx = i;
+    if (selIdx < 0) selIdx = 0;
+
+    trend_->setTag(sel[selIdx]);
+    const TagForecast &cf = fcAll[selIdx];
+    const qint64 stepMs = (series[selIdx].size() > 1)
+                          ? series[selIdx][1].ms - series[selIdx][0].ms : 60000;
+    trend_->setData(series[selIdx], cf.traj.y, cf.traj.upper, cf.traj.lower,
+                    series[selIdx].isEmpty() ? 0 : series[selIdx].last().ms, stepMs);
+
+    logAlarms(sel, series);
+}
+
+void MainWindow::logAlarms(const QVector<TagInfo> &sel, const QVector<Series> &series) {
+    // OUT_OF_SPEC: фиксируем начало каждого эпизода выхода за норму
+    static QSet<QString> seen;               // защита от дублей при перерисовке
+    int logged = 0;
+    for (int i = 0; i < sel.size() && logged < 200; ++i) {
+        const TagInfo &t = sel[i];
+        const Series &s = series[i];
+        bool inEvent = false;
+        for (const Point &p : s) {
+            const bool bad = (p.v > t.hi || p.v < t.lo);
+            if (bad && !inEvent) {
+                inEvent = true;
+                const QDateTime ts = QDateTime::fromMSecsSinceEpoch(p.ms, Qt::UTC);
+                const QString key = QString("%1-%2").arg(t.id).arg(ts.toMSecsSinceEpoch());
+                if (!seen.contains(key)) {
+                    AlarmRecord a;
+                    a.tagId = t.id; a.kind = "OUT_OF_SPEC"; a.ts = ts; a.value = p.v;
+                    a.thresholdHit = (p.v > t.hi) ? t.hi : t.lo;
+                    db_.logAlarm(a);
+                    seen.insert(key);
+                    ++logged;
+                }
+            } else if (!bad) inEvent = false;
+        }
+    }
 }
 
 void MainWindow::exportCsv() {

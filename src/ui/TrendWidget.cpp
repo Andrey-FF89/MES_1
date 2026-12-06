@@ -1,9 +1,6 @@
 #include "TrendWidget.h"
-#include <QtCharts/QSplineSeries>
 #include <QDateTime>
 #include <algorithm>
-
-
 
 TrendWidget::TrendWidget(QWidget *parent) : QChartView(parent) {
     chart_.setAnimationOptions(QChart::NoAnimation);
@@ -22,20 +19,21 @@ TrendWidget::TrendWidget(QWidget *parent) : QChartView(parent) {
     hiLine_ = new QLineSeries(&chart_);
     loLine_ = new QLineSeries(&chart_);
     fcLine_ = new QLineSeries(&chart_);
-    band_upper_ = new QLineSeries(&chart_);
-    band_lower_ = new QLineSeries(&chart_);
-    band_ = new QAreaSeries(band_lower_, band_upper_);
+    bandUpper_ = new QLineSeries(&chart_);
+    bandLower_ = new QLineSeries(&chart_);
+    band_ = new QAreaSeries(bandLower_, bandUpper_);
 
-    hiLine_->setColor(QColor(200, 40, 40));
-    hiLine_->setPen(QPen(QColor(200,40,40), 1.2, Qt::DashLine));
-    loLine_->setColor(QColor(200, 40, 40));
-    loLine_->setPen(QPen(QColor(200,40,40), 1.2, Qt::DashLine));
-    fcLine_->setColor(QColor(30, 90, 220));
-    fcLine_->setPen(QPen(QColor(30,90,220), 1.5, Qt::DashDotLine));
-    band_->setColor(QColor(30, 90, 220, 50));
+    hiLine_->setName("Верхний порог");
+    loLine_->setName("Нижний порог");
+    hiLine_->setPen(QPen(QColor(200, 40, 40), 1.2, Qt::DashLine));
+    loLine_->setPen(QPen(QColor(200, 40, 40), 1.2, Qt::DashLine));
+    fcLine_->setName("Прогноз");
+    fcLine_->setPen(QPen(QColor(30, 90, 220), 1.8, Qt::DashDotLine));
+    band_->setName("Зона 95% (прогноз)");
+    band_->setColor(QColor(30, 90, 220, 45));
     band_->setBorderColor(QColor(30, 90, 220, 0));
-    band_upper_->setColor(QColor(30, 90, 220, 0));
-    band_lower_->setColor(QColor(30, 90, 220, 0));
+    bandUpper_->setColor(QColor(30, 90, 220, 0));
+    bandLower_->setColor(QColor(30, 90, 220, 0));
 
     chart_.addSeries(actual_);
     chart_.addSeries(hiLine_);
@@ -48,7 +46,6 @@ TrendWidget::TrendWidget(QWidget *parent) : QChartView(parent) {
                                 static_cast<QAbstractSeries*>(fcLine_)}) {
         ss->attachAxis(axisX_); ss->attachAxis(axisY_);
     }
-    // зона доверия использует те же оси (polygon по x-ms)
     band_->attachAxis(axisX_);
     band_->attachAxis(axisY_);
     setChart(&chart_);
@@ -59,16 +56,51 @@ void TrendWidget::setTag(const TagInfo &tag) {
     hiLine_->setName(QString("Порог %1").arg(tag.hi));
     loLine_->setName(QString("Порог %1").arg(tag.lo));
     chart_.setTitle(QString("%1 [%2]  регламент: %3…%4")
-                    .arg(tag.name, tag.unit)
-                    .arg(tag.lo).arg(tag.hi));
+                    .arg(tag.name, tag.unit).arg(tag.lo).arg(tag.hi));
+}
+
+void TrendWidget::rebuildOutShading(const Series &s, double lo, double hi) {
+    for (QAreaSeries *a : outBands_) { chart_.removeSeries(a); delete a; }
+    outBands_.clear();
+    const double yLo = axisY_->min(), yHi = axisY_->max();
+    int i = 0;
+    while (i < s.size()) {
+        if (s[i].v <= hi && s[i].v >= lo) { ++i; continue; }
+        int j = i;                                   // участок [i..j) вне нормы
+        while (j < s.size() && (s[j].v > hi || s[j].v < lo)) ++j;
+        auto *up = new QLineSeries(&chart_);
+        auto *dn = new QLineSeries(&chart_);
+        up->setColor(Qt::transparent); dn->setColor(Qt::transparent);
+        for (int k = i; k < j; ++k) {
+            up->append(double(s[k].ms), std::max(s[k].v, hi));
+            dn->append(double(s[k].ms), std::min(s[k].v, lo));
+        }
+        if (j - i == 1) {   // одиночная точка — продублируем для области
+            up->append(double(s[i].ms) + 1, std::max(s[i].v, hi));
+            dn->append(double(s[i].ms) + 1, std::min(s[i].v, lo));
+        }
+        auto *area = new QAreaSeries(dn, up);
+        area->setName(j == i + 1 ? QString() : QStringLiteral("Выход за регламент"));
+        area->setColor(QColor(220, 50, 50, 70));
+        area->setBorderColor(QColor(220, 50, 50, 0));
+        chart_.addSeries(area);
+        area->attachAxis(axisX_); area->attachAxis(axisY_);
+        outBands_.push_back(area);
+        i = j;
+    }
+    Q_UNUSED(yLo); Q_UNUSED(yHi);
 }
 
 void TrendWidget::setData(const Series &actual,
-                          const QVector<QPointF> &fcY,
-                          qint64 endMs, int horizonMin, double sigma) {
-    actualData_ = actual;
-    if (actual.isEmpty()) { actual_->clear(); return; }
-
+                          const QVector<double> &fcY,
+                          const QVector<double> &fcUpper,
+                          const QVector<double> &fcLower,
+                          qint64 endMs, qint64 stepMs) {
+    if (actual.isEmpty()) {
+        actual_->clear(); fcLine_->clear();
+        bandUpper_->clear(); bandLower_->clear();
+        return;
+    }
     // --- прореживание для отрисовки (не более ~2000 точек)
     const int maxPts = 2000;
     const int stride = std::max(1, int(actual.size()) / maxPts);
@@ -78,53 +110,39 @@ void TrendWidget::setData(const Series &actual,
     actual_->setName(tag_.name + " факт");
 
     qint64 t0 = actual.first().ms, t1 = actual.last().ms;
+    const qint64 tFcEnd = endMs + qint64(fcY.size()) * stepMs;
     axisX_->setRange(QDateTime::fromMSecsSinceEpoch(t0, Qt::UTC),
-                     QDateTime::fromMSecsSinceEpoch(t1 + horizonMin * 60000LL, Qt::UTC));
+                     QDateTime::fromMSecsSinceEpoch(std::max(t1, tFcEnd), Qt::UTC));
 
-    // --- пороги горизонтальными линиями поверх всего диапазона X
-    hiLine_->clear(); loLine_->clear();
-    hiLine_->append(double(t0), tag_.hi); hiLine_->append(double(t1 + horizonMin * 60000LL), tag_.hi);
-    loLine_->append(double(t0), tag_.lo); loLine_->append(double(t1 + horizonMin * 60000LL), tag_.lo);
-
-    // --- Y-диапазон с запасом
+    // --- Y-диапазон (сначала! — используется в затенении)
     double ymin = tag_.lo, ymax = tag_.hi;
     for (const Point &p : actual) { ymin = std::min(ymin, p.v); ymax = std::max(ymax, p.v); }
-    for (const QPointF &pf : fcY) { ymin = std::min(ymin, pf.y() - 1.96*sigma); ymax = std::max(ymax, pf.y() + 1.96*sigma); }
-    double pad = (ymax - ymin) * 0.07 + 1e-9;
+    for (int i = 0; i < fcY.size(); ++i) {
+        if (i < fcUpper.size()) ymax = std::max(ymax, fcUpper[i]);
+        if (i < fcLower.size()) ymin = std::min(ymin, fcLower[i]);
+    }
+    const double pad = (ymax - ymin) * 0.07 + 1e-9;
     axisY_->setRange(ymin - pad, ymax + pad);
 
-    // --- маркеры выхода за норму (подсветка): отдельная точечная серия
-    for (auto *m : outMarkers_) { chart_.removeSeries(m); delete m; }
-    outMarkers_.clear();
-    auto *mk = new QLineSeries(&chart_);
-    mk->setColor(Qt::transparent);
-    mk->setPointsVisible(true);
-    mk->setMarkerSize(6);
-    QColor bad(220, 50, 50, 180);
-    for (const Point &p : actual)
-        if (p.v > tag_.hi || p.v < tag_.lo) {
-            mk->append(double(p.ms), p.v);
-            mk->setColor(bad);
-        }
-    mk->setName("Выход за регламент");
-    chart_.addSeries(mk);
-    mk->attachAxis(axisX_); mk->attachAxis(axisY_);
-    outMarkers_.push_back(mk);
+    // --- пороги горизонтальными линиями
+    hiLine_->clear(); loLine_->clear();
+    const qint64 xEnd = std::max(t1, tFcEnd);
+    hiLine_->append(double(t0), tag_.hi); hiLine_->append(double(xEnd), tag_.hi);
+    loLine_->append(double(t0), tag_.lo); loLine_->append(double(xEnd), tag_.lo);
+
+    // --- затенение участков выхода за норму
+    rebuildOutShading(actual, tag_.lo, tag_.hi);
 
     // --- прогноз + зона доверия
-    fcLine_->clear();
-    band_upper_->clear(); band_lower_->clear();
+    fcLine_->clear(); bandUpper_->clear(); bandLower_->clear();
     if (!fcY.isEmpty() && endMs > 0) {
-        fcLine_->setName(QString("Прогноз (%1 мин)").arg(horizonMin));
-        band_->setName("Зона 95%");
-        band_upper_->clear(); band_lower_->clear();
-        for (const QPointF &pf : fcY) {
-            const qint64 tx = endMs + qint64(pf.x() * 60000.0);
-            fcLine_->append(double(tx), pf.y());
-            band_upper_->append(double(tx), pf.y() + 1.96 * sigma);
-            band_lower_->append(double(tx), pf.y() - 1.96 * sigma);
+        for (int i = 0; i < fcY.size(); ++i) {
+            const double tx = double(endMs + qint64(i + 1) * stepMs);
+            fcLine_->append(tx, fcY[i]);
+            if (i < fcUpper.size()) bandUpper_->append(tx, fcUpper[i]);
+            if (i < fcLower.size()) bandLower_->append(tx, fcLower[i]);
         }
+        // соединить факт с прогнозом
+        fcLine_->insert(0, QPointF(double(t1), actual.last().v));
     }
 }
-
-void TrendWidget::rebuildBands() { /* reserved */ }
