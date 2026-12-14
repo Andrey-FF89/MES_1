@@ -23,6 +23,10 @@
 #include <cmath>
 #include <omp.h>
 
+static inline qint64 ss_lastMs(const Series &s) {
+    return s.isEmpty() ? 0 : s.last().ms;
+}
+
 MainWindow::MainWindow(Database &db, ModelStore &ms, QWidget *p)
     : QMainWindow(p), db_(db), ms_(ms) {
     tags_ = db_.tags();
@@ -168,10 +172,14 @@ void MainWindow::refresh() {
         return;
     }
 
-    // загрузка рядов из БД
+    // загрузка рядов из БД (окно расширяем в прошлое на лаги модели,
+    // чтобы прогноз был корректен даже при малом числе точек в интервале)
+    int maxLags = 0;
+    for (const LagModel &m : ms_.all()) maxLags = qMax(maxLags, m.lags);
+    const QDateTime loadFrom = t0.addSecs(-qint64(maxLags + 5) * 60);
     QVector<Series> series(sel.size());
     for (int i = 0; i < sel.size(); ++i)
-        series[i] = db_.loadSeries(sel[i].id, t0, t1);
+        series[i] = db_.loadSeries(sel[i].id, loadFrom, t1);
 
     // OpenMP: параллельная сводка отклонений по тегам
     const qint64 tCalc0 = QDateTime::currentMSecsSinceEpoch();
@@ -198,7 +206,9 @@ void MainWindow::refresh() {
             f.valid ? QString::number(f.predHorizon, 'f', 2) : "—"));
         if (f.etaMs >= 0) {
             ++nWarn;
-            const qint64 endMs = series[i].isEmpty() ? 0 : series[i].last().ms;
+            // ETA считаем от последней ФАКТИЧЕСКОЙ точки ряда (прогноз
+            // строится именно от неё), а не от конца выбранного интервала
+            const qint64 endMs = ss_lastMs(series[i]);
             const QDateTime eta = QDateTime::fromMSecsSinceEpoch(endMs + f.etaMs, Qt::UTC);
             alarmsTable_->setItem(i, 3, new QTableWidgetItem(
                 QString("+%1 мин → %2").arg(f.etaMs / 60000.0, 0, 'f', 0)
@@ -234,17 +244,38 @@ void MainWindow::refresh() {
 
     trend_->setTag(sel[selIdx]);
     const TagForecast &cf = fcAll[selIdx];
-    const qint64 stepMs = (series[selIdx].size() > 1)
-                          ? series[selIdx][1].ms - series[selIdx][0].ms : 60000;
-    trend_->setData(series[selIdx], cf.traj.y, cf.traj.upper, cf.traj.lower,
-                    series[selIdx].isEmpty() ? 0 : series[selIdx].last().ms, stepMs);
+    // шаг ряда считаем по точкам внутри выбранного интервала (окно загрузки
+    // шире — первые точки относятся к «предыстории» для лагов модели)
+    qint64 stepMs = 60000;
+    {
+        const Series &ss = series[selIdx];
+        for (int i = 1; i < ss.size(); ++i)
+            if (ss[i].ms >= t0.toMSecsSinceEpoch()) { stepMs = ss[i].ms - ss[i-1].ms; break; }
+    }
+    // прогноз рисуем от конца выбранного интервала; если фактические данные
+    // кончаются раньше (разрыв) — соединяем с последней фактической точкой
+    const qint64 lastActual = ss_lastMs(series[selIdx]);
+    const qint64 anchorMs = qMax(t1.toMSecsSinceEpoch(), lastActual);
+    QVector<double> fcY = cf.traj.y, fcUp = cf.traj.upper, fcLo = cf.traj.lower;
+    if (cf.valid && anchorMs > lastActual && !fcY.isEmpty()) {
+        const qint64 gapSteps = (anchorMs - lastActual) / stepMs;
+        if (gapSteps > 0 && gapSteps < fcY.size()) {
+            fcY = fcY.mid(int(gapSteps));
+            fcUp = fcUp.mid(int(gapSteps));
+            fcLo = fcLo.mid(int(gapSteps));
+        } else if (gapSteps >= fcY.size()) {
+            fcY.clear(); fcUp.clear(); fcLo.clear();   // горизонт уже «просрочен»
+        }
+    }
+    trend_->setData(series[selIdx], fcY, fcUp, fcLo, anchorMs, stepMs);
 
     logAlarms(sel, series);
 }
 
 void MainWindow::logAlarms(const QVector<TagInfo> &sel, const QVector<Series> &series) {
-    // OUT_OF_SPEC: фиксируем начало каждого эпизода выхода за норму
-    static QSet<QString> seen;               // защита от дублей при перерисовке
+    // OUT_OF_SPEC: фиксируем начало каждого эпизода выхода за норму.
+    // Дубли отсекаются на стороне БД (уникальный индекс), поэтому журнал
+    // переживает перезапуск приложения.
     int logged = 0;
     for (int i = 0; i < sel.size() && logged < 200; ++i) {
         const TagInfo &t = sel[i];
@@ -254,18 +285,30 @@ void MainWindow::logAlarms(const QVector<TagInfo> &sel, const QVector<Series> &s
             const bool bad = (p.v > t.hi || p.v < t.lo);
             if (bad && !inEvent) {
                 inEvent = true;
-                const QDateTime ts = QDateTime::fromMSecsSinceEpoch(p.ms, Qt::UTC);
-                const QString key = QString("%1-%2").arg(t.id).arg(ts.toMSecsSinceEpoch());
-                if (!seen.contains(key)) {
-                    AlarmRecord a;
-                    a.tagId = t.id; a.kind = "OUT_OF_SPEC"; a.ts = ts; a.value = p.v;
-                    a.thresholdHit = (p.v > t.hi) ? t.hi : t.lo;
-                    db_.logAlarm(a);
-                    seen.insert(key);
-                    ++logged;
-                }
+                AlarmRecord a;
+                a.tagId = t.id; a.kind = "OUT_OF_SPEC";
+                a.ts = QDateTime::fromMSecsSinceEpoch(p.ms, Qt::UTC);
+                a.value = p.v;
+                a.thresholdHit = (p.v > t.hi) ? t.hi : t.lo;
+                if (db_.logAlarm(a)) ++logged;   // false = дубль/ошибка
             } else if (!bad) inEvent = false;
         }
+    }
+
+    // FORECAST_BREACH: предупреждение по текущему прогнозу (горизонт моделей).
+    const QString algo = modelBox_->currentIndex() == 0 ? "ridge" : "linear_lag";
+    auto fcAll = Predictor::run(sel, series, ms_, algo);
+    for (int i = 0; i < fcAll.size() && i < sel.size(); ++i) {
+        const TagForecast &f = fcAll[i];
+        if (!f.valid || f.etaMs < 0) continue;
+        const qint64 lastMs = ss_lastMs(series[i]);
+        AlarmRecord a;
+        a.tagId = sel[i].id; a.kind = "FORECAST_BREACH";
+        a.ts = QDateTime::fromMSecsSinceEpoch(lastMs, Qt::UTC);
+        a.value = f.predHorizon;
+        a.thresholdHit = f.breachLevel;
+        a.etaTs = QDateTime::fromMSecsSinceEpoch(lastMs + f.etaMs, Qt::UTC);
+        db_.logAlarm(a);
     }
 }
 

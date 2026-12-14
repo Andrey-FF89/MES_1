@@ -1,0 +1,6 @@
+/workspace/build/CMakeFiles/mes_monitor.dir
+/workspace/build/CMakeFiles/core_tests.dir
+/workspace/build/CMakeFiles/edit_cache.dir
+/workspace/build/CMakeFiles/rebuild_cache.dir
+/workspace/build/CMakeFiles/mes_monitor_autogen.dir
+/workspace/build/CMakeFiles/core_tests_autogen.dir
