@@ -231,8 +231,8 @@ void MainWindow::refresh() {
     forecastLabel_->setText(!warnHtml.isEmpty()
         ? warnHtml + QString("  Всего предупреждений: %1.").arg(nWarn)
         : QString("Прогноз (%1): выход за регламент не ожидается ни по одному тегу "
-                  "в горизонте моделей. Параллельный расчёт: %2 потоков, %.1 мс.")
-          .arg(algo).arg(omp_get_max_threads()).arg(calcMs));
+                  "в горизонте моделей. Параллельный расчёт: %2 потоков, %3 мс.")
+          .arg(algo).arg(omp_get_max_threads()).arg(calcMs, 0, 'f', 1));
 
     // график: кликнутый тег (или первый отмеченный)
     int chartIdx = tagList_->currentRow();
