@@ -68,6 +68,13 @@ Series Database::loadSeries(int tagId, const QDateTime &from, const QDateTime &t
 
 bool Database::logAlarm(const AlarmRecord &a, QString *err) {
     QSqlQuery q(db_);
+    // dedup: тот же тег + момент + тип уже зарегистрирован
+    q.prepare("SELECT 1 FROM alarm_log WHERE tag_id=? AND ts=? AND kind=? LIMIT 1");
+    q.addBindValue(a.tagId);
+    q.addBindValue(a.ts.toString(Qt::ISODateWithMs));
+    q.addBindValue(a.kind);
+    if (q.exec() && q.next()) return false;
+
     q.prepare("INSERT INTO alarm_log(tag_id, ts, kind, value, threshold_hit, eta_ts)"
               " VALUES (?,?,?,?,?,?)");
     q.addBindValue(a.tagId);

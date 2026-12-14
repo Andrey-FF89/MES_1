@@ -25,14 +25,19 @@ QVector<DeviationStats> DeviationAnalyzer::analyzeShift(
         double sum = 0.0;
         QVector<double> vals;
         vals.reserve(s.size());
-        const qint64 dt = (s.size() > 1) ? (s[1].ms - s[0].ms) : 0;
-        for (const Point &p : s) {
+        for (int idx = 0; idx < s.size(); ++idx) {
+            const Point &p = s[idx];
             sum += p.v;
             vals.push_back(p.v);
             const bool bad = (p.v > t.hi || p.v < t.lo);
             if (bad) {
                 st.nOutPoints++;
-                st.outMs += dt;                       // время «вне нормы»
+                // время «вне нормы»: интервал до след. точки (или от пред.),
+                // устойчив к разрывам данных и пропускам
+                const qint64 seg = (idx + 1 < s.size())
+                                   ? (s[idx + 1].ms - p.ms)
+                                   : ((idx > 0) ? (p.ms - s[idx - 1].ms) : 0);
+                st.outMs += qBound<qint64>(qint64(0), seg, qint64(2 * 3600000));
                 st.maxDevHi = std::max(st.maxDevHi, p.v - t.hi);
                 st.maxDevLo = std::max(st.maxDevLo, t.lo - p.v);
                 if (!inEvent) { st.events++; inEvent = true; }
