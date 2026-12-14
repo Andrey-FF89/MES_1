@@ -2272,13 +2272,16 @@ CMakeFiles/core_tests.dir/tests_main.cpp.o: /workspace/tests_main.cpp \
   /workspace/src/stats/DeviationAnalyzer.h \
   /usr/include/x86_64-linux-gnu/qt6/QtCore/QtGlobal \
   /usr/include/x86_64-linux-gnu/qt6/QtCore/qglobal.h \
+  /workspace/src/stats/Predictor.h \
+  /workspace/src/core/Forecaster.h \
   /usr/include/x86_64-linux-gnu/qt6/QtCore/QCoreApplication \
   /usr/include/x86_64-linux-gnu/qt6/QtCore/qcoreapplication.h \
   /usr/include/x86_64-linux-gnu/qt6/QtCore/qcoreevent.h \
   /usr/include/x86_64-linux-gnu/qt6/QtCore/qeventloop.h \
   /usr/include/x86_64-linux-gnu/qt6/QtCore/qnativeinterface.h \
   /usr/include/x86_64-linux-gnu/qt6/QtCore/qcoreapplication_platform.h \
-  /usr/include/x86_64-linux-gnu/qt6/QtCore/qcoreapplication.h
+  /usr/include/x86_64-linux-gnu/qt6/QtCore/qcoreapplication.h \
+  /usr/lib/gcc/x86_64-linux-gnu/12/include/omp.h
 
 
 /usr/include/x86_64-linux-gnu/qt6/QtCore/qcoreevent.h:
