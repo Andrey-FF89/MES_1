@@ -1,1 +1,3 @@
-db/mes.sqlite
+build/
+*.sqlite-shm
+*.sqlite-wal
